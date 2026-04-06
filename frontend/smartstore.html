@@ -143,8 +143,25 @@
                 <button class="btn btn-sm btn-gray" onclick="selectAll()">전체선택</button>
                 <button class="btn btn-sm btn-gray" onclick="deselectAll()">전체해제</button>
                 <span style="flex:1;"></span>
-                <button class="btn btn-red" onclick="autoReg('gimpo')" id="b-gp">김포 로젠등록</button>
-                <button class="btn btn-orange" onclick="autoReg('yongsan')" id="b-ys">용산 로젠등록</button>
+                <button class="btn btn-red" onclick="autoReg('gimpo')" id="b-gp">김포 통합등록</button>
+                <button class="btn btn-orange" onclick="autoReg('yongsan')" id="b-ys">용산 통합등록</button>
+            </div>
+
+            <!-- 분리 처리 버튼 -->
+            <div id="sep-bar" style="display:none; margin-top:12px; padding:14px 16px; background:#f8fafc; border:2px dashed #cbd5e1; border-radius:10px;">
+                <div style="font-size:13px; font-weight:700; color:#475569; margin-bottom:10px;">개별 처리</div>
+                <div style="display:flex; gap:10px; flex-wrap:wrap; align-items:center;">
+                    <button class="btn btn-sm btn-blue" onclick="doErpOnly()" id="b-erp-only">ERP 매출만</button>
+                    <span style="width:1px;height:24px;background:#e2e8f0;"></span>
+                    <button class="btn btn-sm btn-red" onclick="doLogenOnly('gimpo')" id="b-lg-gp">김포 로젠만</button>
+                    <button class="btn btn-sm btn-orange" onclick="doLogenOnly('yongsan')" id="b-lg-ys">용산 로젠만</button>
+                    <span style="width:1px;height:24px;background:#e2e8f0;"></span>
+                    <button class="btn btn-sm btn-green" onclick="doConfirmOnly()" id="b-confirm">발주확인만</button>
+                    <button class="btn btn-sm btn-gray" onclick="doDispatchOnly()" id="b-dispatch" disabled>발송처리</button>
+                    <span style="font-size:11px;color:#94a3b8;" id="dispatch-info">로젠 등록 후 활성화</span>
+                </div>
+                <div class="sb" id="s-sep"></div>
+                <div class="rg" id="res-sep" style="display:none;"></div>
             </div>
 
             <div style="margin-top:12px;">
@@ -285,6 +302,7 @@ async function fetchOrders(){
 // ── 선택 바 ──
 function showSelBar(show) {
     document.getElementById('sel-bar').style.display = show ? 'flex' : 'none';
+    document.getElementById('sep-bar').style.display = show ? 'block' : 'none';
     if(show) updateSelCount();
 }
 
@@ -295,6 +313,10 @@ function updateSelCount() {
     const hasSelection = _checkedSet.size > 0;
     document.getElementById('b-gp').disabled = !hasSelection;
     document.getElementById('b-ys').disabled = !hasSelection;
+    document.getElementById('b-erp-only').disabled = !hasSelection;
+    document.getElementById('b-lg-gp').disabled = !hasSelection;
+    document.getElementById('b-lg-ys').disabled = !hasSelection;
+    document.getElementById('b-confirm').disabled = !hasSelection;
     // 행 스타일
     document.querySelectorAll('tr[data-poid]').forEach(tr => {
         const poid = tr.getAttribute('data-poid');
@@ -625,6 +647,185 @@ function mapMsg(t, m) {
     const e = document.getElementById('s-map');
     e.className = 'sb ' + t;
     e.textContent = m;
+}
+
+// ═══════════════════════════════════════
+//  분리 처리 함수들
+// ═══════════════════════════════════════
+let _lastLogenResult = null;
+
+function getSelectedOrders(){
+    return _rawOrders ? _rawOrders.filter(o => _checkedSet.has(getProductOrderId(o))) : [];
+}
+
+function buildOrderGroups(sel){
+    const groups={};
+    for(const o of sel){
+        const oid=getOrderId(o), poid=getProductOrderId(o);
+        if(!oid||!poid) continue;
+        if(!groups[oid]) groups[oid]=[];
+        groups[oid].push({orderId:oid, productOrderId:poid});
+    }
+    return groups;
+}
+
+function updateDispatchBtn(){
+    const b=document.getElementById('b-dispatch');
+    const info=document.getElementById('dispatch-info');
+    if(_lastLogenResult && _lastLogenResult.logen.tracking_numbers.length>0){
+        b.disabled=false;
+        info.textContent='운송장 '+_lastLogenResult.logen.tracking_numbers.length+'건 준비됨';
+        info.style.color='#16a34a';
+    } else {
+        b.disabled=true;
+        info.textContent='로젠 등록 후 활성화';
+        info.style.color='#94a3b8';
+    }
+}
+
+function sepMsg(t,m){ ss('s-sep',t,m); }
+function showSepRes(html){ const g=document.getElementById('res-sep'); g.style.display='grid'; g.innerHTML=html; }
+
+// ── ERP 독립 ──
+async function doErpOnly(){
+    const sel=getSelectedOrders();
+    if(!sel.length){ sepMsg('warn','선택된 주문이 없습니다.'); return; }
+    const groups=new Set(sel.map(o=>getOrderId(o)));
+    if(!confirm(`ERP 매출만 등록\n\n선택: ${sel.length}건 (${groups.size}그룹)\n\nERP 매출만 등록합니다.`)) return;
+
+    const b=document.getElementById('b-erp-only'), ot=b.innerHTML;
+    b.disabled=true; b.innerHTML='처리 중...';
+    sepMsg('load',`ERP 매출 등록 중... (${sel.length}건)`);
+    log(`=== ERP 독립 등록 (${sel.length}건) ===`);
+
+    try{
+        const r=await(await fetch(B+'/api/smartstore/erp-only',{
+            method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(sel),
+        })).json();
+        const erp=r.erp||{}, s=r.summary||{};
+        if(erp.success){
+            sepMsg('ok',`ERP 매출 등록 완료! (${erp.lines||0}건)`);
+            log('ERP OK: '+JSON.stringify(s));
+        } else {
+            sepMsg('err','ERP 실패: '+(typeof erp.error==='object'?JSON.stringify(erp.error):erp.error||''));
+        }
+        showSepRes(`<div class="rc ${erp.success?'g':'r'}"><h3>ERP 판매입력</h3><div class="v">${erp.lines||0}건</div><div class="d">매칭 ${s.erp_matched||0} + 택배 ${s.erp_delivery_count||0}${s.erp_unmatched>0?'<br><span style="color:#dc2626;">미매칭 '+s.erp_unmatched+'건</span>':''}</div></div>`);
+
+        // 미매칭 표시
+        const um=r.unmatched_items||[];
+        if(um.length>0){
+            document.getElementById('card-result').style.display='block';
+            document.getElementById('unmatched-section').style.display='block';
+            document.getElementById('unmatched-cnt').textContent=um.length;
+            let h=`<table><thead><tr><th>상품번호</th><th>상품명</th><th>옵션</th><th>수량</th><th>정산금액</th><th>수령인</th><th>품목코드</th><th>모델명</th><th></th></tr></thead><tbody>`;
+            for(let i=0;i<um.length;i++){
+                const u=um[i], pno=u.productNo||'';
+                h+=`<tr><td class="mono">${pno}</td><td>${u.productName||''}</td><td>${u.optionInfo||''}</td><td style="text-align:center">${u.quantity||0}</td><td style="text-align:right">${Number(u.settlementAmount||0).toLocaleString()}원</td><td>${u.rcvName||''}</td><td><input class="inp-sm" id="um-erp-${i}" placeholder="품목코드"></td><td><input class="inp-sm" id="um-model-${i}" placeholder="모델명" style="width:100px;"></td><td><button class="btn-xs btn-xs-green" onclick="addMapFromUnmatched('${pno}',${i})">매핑추가</button></td></tr>`;
+            }
+            document.getElementById('unmatched-tbl').innerHTML=h+'</tbody></table>';
+        }
+    }catch(e){sepMsg('err',e.message);}
+    finally{b.disabled=false;b.innerHTML='ERP 매출만';updateSelCount();}
+}
+
+// ── 로젠 독립 ──
+async function doLogenOnly(wh){
+    const sel=getSelectedOrders();
+    if(!sel.length){ sepMsg('warn','선택된 주문이 없습니다.'); return; }
+    const nm=wh==='gimpo'?'김포':'용산';
+    const groups=new Set(sel.map(o=>getOrderId(o)));
+    if(!confirm(`${nm} 로젠 송장만 등록\n\n선택: ${sel.length}건 (${groups.size}그룹)\n\n로젠만 등록합니다.`)) return;
+
+    const bg=document.getElementById('b-lg-gp'), by=document.getElementById('b-lg-ys');
+    bg.disabled=by.disabled=true;
+    const ab=wh==='gimpo'?bg:by, ot=ab.innerHTML;
+    ab.innerHTML='처리 중...';
+    sepMsg('load',`${nm} 로젠 등록 중...`);
+    log(`=== ${nm} 로젠 독립 등록 (${sel.length}건) ===`);
+
+    try{
+        const r=await(await fetch(B+'/api/smartstore/logen-only?warehouse='+wh,{
+            method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(sel),
+        })).json();
+        const lg=r.logen||{}, s=r.summary||{}, tns=lg.tracking_numbers||[];
+        if(lg.success&&tns.length>0){
+            sepMsg('ok',`${nm} 로젠 완료! 운송장 ${tns.length}건`);
+            log('Logen OK: '+JSON.stringify(s));
+            _lastLogenResult={warehouse:wh, logen:lg, selectedOrders:sel, orderGroups:buildOrderGroups(sel)};
+            updateDispatchBtn();
+        } else {
+            sepMsg(lg.success?'warn':'err', lg.success?'운송장 채번 0건':'로젠 실패: '+(lg.error||''));
+        }
+        showSepRes(`<div class="rc ${lg.success&&tns.length>0?'g':'r'}"><h3>로젠 (${nm})</h3><div class="v">${tns.length}건</div><div class="d">등록 ${s.logen_registered||0}그룹</div></div>`);
+    }catch(e){sepMsg('err',e.message);}
+    finally{bg.disabled=by.disabled=false;ab.innerHTML=ot;updateSelCount();}
+}
+
+// ── 발주확인 독립 ──
+async function doConfirmOnly(){
+    const sel=getSelectedOrders();
+    if(!sel.length){ sepMsg('warn','선택된 주문이 없습니다.'); return; }
+    if(!confirm(`발주확인\n\n선택: ${sel.length}건\n\n네이버 발주확인만 처리합니다.`)) return;
+
+    const b=document.getElementById('b-confirm'), ot=b.innerHTML;
+    b.disabled=true; b.innerHTML='처리 중...';
+    sepMsg('load',`발주확인 중... (${sel.length}건)`);
+    log(`=== 발주확인 (${sel.length}건) ===`);
+
+    try{
+        const r=await(await fetch(B+'/api/smartstore/confirm-only',{
+            method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(sel),
+        })).json();
+        const c=r.confirm||{};
+        if(c.confirmed>0){
+            sepMsg('ok',`발주확인 완료! ${c.confirmed}건`);
+        } else {
+            sepMsg('warn','발주확인: '+(c.message||'0건'));
+        }
+        showSepRes(`<div class="rc ${c.confirmed>0?'g':'y'}"><h3>발주확인</h3><div class="v">${c.confirmed||0}건</div><div class="d">${c.message||''}</div></div>`);
+    }catch(e){sepMsg('err',e.message);}
+    finally{b.disabled=false;b.innerHTML='발주확인만';}
+}
+
+// ── 발송처리 독립 ──
+async function doDispatchOnly(){
+    if(!_lastLogenResult){ sepMsg('warn','로젠 등록 결과가 없습니다.'); return; }
+    const tns=_lastLogenResult.logen.tracking_numbers||[];
+    const groups=_lastLogenResult.orderGroups;
+    if(!tns.length){ sepMsg('warn','운송장번호가 없습니다.'); return; }
+
+    const oidList=Object.keys(groups);
+    const dispatchList=[];
+    for(const tn of tns){
+        const oid=oidList[tn.index];
+        if(!oid||!groups[oid]) continue;
+        for(const po of groups[oid]){
+            dispatchList.push({productOrderId:po.productOrderId, trackingNumber:tn.slip_no});
+        }
+    }
+    if(!dispatchList.length){ sepMsg('warn','매칭 가능한 발송 건이 없습니다.'); return; }
+    if(!confirm(`발송처리\n\n${dispatchList.length}건에 운송장번호를 등록합니다.`)) return;
+
+    const b=document.getElementById('b-dispatch'), ot=b.innerHTML;
+    b.disabled=true; b.innerHTML='처리 중...';
+    sepMsg('load',`발송처리 중... (${dispatchList.length}건)`);
+    log(`=== 발송처리 (${dispatchList.length}건) ===`);
+
+    try{
+        const r=await(await fetch(B+'/api/smartstore/dispatch-only',{
+            method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(dispatchList),
+        })).json();
+        const d=r.dispatch||{};
+        if(d.dispatched>0){
+            sepMsg('ok',`발송처리 완료! ${d.dispatched}건`);
+        } else {
+            sepMsg('warn','발송처리: '+(d.message||'0건'));
+        }
+        showSepRes(`<div class="rc ${d.dispatched>0?'g':'y'}"><h3>발송처리</h3><div class="v">${d.dispatched||0}건</div><div class="d">${d.message||''}</div></div>`);
+        _lastLogenResult=null;
+        updateDispatchBtn();
+    }catch(e){sepMsg('err',e.message);}
+    finally{b.disabled=false;b.innerHTML='발송처리';}
 }
 
 setInterval(()=>{document.getElementById('clock').textContent=new Date().toLocaleString('ko-KR',{timeZone:'Asia/Seoul'});},1000);

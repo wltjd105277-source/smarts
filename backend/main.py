@@ -153,6 +153,10 @@ _ACTIVITY_ACTIONS = {
     ("POST", "/api/inventory-monitor/telegram/test"): "텔레그램 연결 테스트",
     ("GET", "/api/smartstore/orders"): "스마트스토어 주문수집",
     ("POST", "/api/smartstore/auto-register-logen"): "스마트스토어 자동등록",
+    ("POST", "/api/smartstore/erp-only"): "스마트스토어 ERP독립등록",
+    ("POST", "/api/smartstore/logen-only"): "스마트스토어 로젠독립등록",
+    ("POST", "/api/smartstore/confirm-only"): "스마트스토어 발주확인",
+    ("POST", "/api/smartstore/dispatch-only"): "스마트스토어 발송처리",
     ("POST", "/api/barcode/parse-po"): "바코드 PO 파싱",
     ("POST", "/api/barcode/send-to-ecount"): "바코드 이카운트 전송",
     ("POST", "/api/barcode/download-po"): "바코드 PO 다운로드",
@@ -351,6 +355,23 @@ async def serve_smartstore_page():
         return JSONResponse({"error": "smartstore.html not found"}, status_code=404)
     return FileResponse(
         ss_html,
+        media_type="text/html",
+        headers={
+            "Cache-Control": "no-cache, no-store, must-revalidate",
+            "Pragma": "no-cache",
+            "Expires": "0",
+        },
+    )
+
+
+@app.get("/sales-daily", include_in_schema=False)
+async def serve_sales_daily_page():
+    """일별 거래처 전일대비 판매현황 페이지"""
+    html = FRONTEND_DIR / "sales_daily.html"
+    if not html.exists():
+        return JSONResponse({"error": "sales_daily.html not found"}, status_code=404)
+    return FileResponse(
+        html,
         media_type="text/html",
         headers={
             "Cache-Control": "no-cache, no-store, must-revalidate",

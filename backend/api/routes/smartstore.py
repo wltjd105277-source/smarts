@@ -270,6 +270,224 @@ async def reload_product_map():
 
 
 # ═══════════════════════════════════════════
+# ERP 독립 등록
+# ═══════════════════════════════════════════
+
+def _parse_selected_orders(selected_orders: list[dict]):
+    """선택된 주문을 파싱하여 order_groups, all_po_ids 반환"""
+    order_groups = {}
+    all_po_ids = []
+    for o in selected_orders:
+        od = o.get("order", {})
+        po = o.get("productOrder", {})
+        oid = od.get("orderId", "")
+        poid = po.get("productOrderId", "")
+        if not oid or not poid:
+            continue
+        all_po_ids.append(poid)
+        if oid not in order_groups:
+            order_groups[oid] = []
+        product_id = str(po.get("productId", "") or po.get("productNo", "") or "")
+        seller_code = po.get("sellerProductCode", "") or ""
+        order_groups[oid].append({
+            "orderId": oid, "productOrderId": poid,
+            "productName": po.get("productName", ""),
+            "productNo": product_id, "productId": product_id,
+            "sellerProductCode": seller_code,
+            "optionInfo": po.get("productOption", "") or seller_code,
+            "quantity": po.get("quantity", 1),
+            "settlementAmount": po.get("expectedSettlementAmount", 0) or po.get("totalPaymentAmount", 0),
+            "deliveryFeeType": po.get("shippingFeeType", ""),
+            "rcvName": po.get("shippingAddress", {}).get("name", ""),
+            "rcvTel": po.get("shippingAddress", {}).get("tel1", ""),
+            "rcvAddr": (po.get("shippingAddress", {}).get("baseAddress", "") + " " +
+                        po.get("shippingAddress", {}).get("detailedAddress", "")).strip(),
+        })
+    return order_groups, all_po_ids
+
+
+@router.post("/erp-only")
+async def erp_only(selected_orders: list[dict] = Body(...)):
+    """ERP 매출만 독립으로 등록 (로젠/발주확인/발송처리 없음)"""
+    from services.erp_client_ss import ERPClientSS
+
+    try:
+        if not selected_orders:
+            return {"success": True, "message": "선택된 주문이 없습니다.", "erp": None}
+
+        order_groups, all_po_ids = _parse_selected_orders(selected_orders)
+        logger.info(f"[SS:ERP] 선택 주문: {len(all_po_ids)}건, {len(order_groups)}그룹")
+
+        DELIVERY_PROD_CD = "DEL-매출배002"
+        erp_lines = []
+        unmatched_items = []
+
+        for oid, group in order_groups.items():
+            for o in group:
+                code = _match_item_code(o)
+                qty = int(o.get("quantity", 1) or 1)
+                settle = float(o.get("settlementAmount", 0) or 0)
+                if code:
+                    erp_lines.append({"prod_cd": code, "qty": qty, "price": round(settle / qty, 2) if qty else 0})
+                else:
+                    unmatched_items.append({
+                        "orderId": oid,
+                        "productOrderId": o.get("productOrderId", ""),
+                        "productNo": o.get("productNo", "") or o.get("productId", ""),
+                        "productName": o.get("productName", ""),
+                        "optionInfo": o.get("optionInfo", ""),
+                        "quantity": qty, "settlementAmount": settle,
+                        "rcvName": o.get("rcvName", ""),
+                    })
+
+        delivery_count = len(order_groups)
+        if delivery_count > 0:
+            erp_lines.append({"prod_cd": DELIVERY_PROD_CD, "qty": delivery_count, "price": 0})
+
+        if not erp_lines:
+            return {"success": True, "erp": {"success": True, "lines": 0, "message": "ERP 입력 대상 없음"},
+                    "unmatched_items": unmatched_items,
+                    "summary": {"total_orders": len(all_po_ids), "erp_lines": 0, "erp_unmatched": len(unmatched_items)}}
+
+        if not SMARTSTORE_CUST_CODE:
+            return {"success": False, "erp": {"success": False, "error": "SMARTSTORE_CUST_CODE 미설정"},
+                    "unmatched_items": unmatched_items}
+
+        erp = ERPClientSS()
+        await erp.ensure_session()
+        erp_res = await erp.save_sale(SMARTSTORE_CUST_CODE, erp_lines, SMARTSTORE_WH_CODE, SMARTSTORE_EMP_CODE)
+        erp_res["lines"] = len(erp_lines)
+        erp_res["sent_prod_codes"] = [l["prod_cd"] for l in erp_lines]
+
+        return {
+            "success": True,
+            "erp": erp_res,
+            "unmatched_items": unmatched_items,
+            "summary": {
+                "total_orders": len(all_po_ids),
+                "total_groups": len(order_groups),
+                "erp_matched": len(erp_lines) - (1 if delivery_count > 0 else 0),
+                "erp_unmatched": len(unmatched_items),
+                "erp_delivery_count": delivery_count,
+                "erp_lines": len(erp_lines),
+            },
+        }
+    except Exception as e:
+        logger.error(f"[SS:ERP] 오류: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+# ═══════════════════════════════════════════
+# 로젠 독립 등록
+# ═══════════════════════════════════════════
+
+@router.post("/logen-only")
+async def logen_only(
+    warehouse: str = Query(..., pattern="^(gimpo|yongsan)$"),
+    selected_orders: list[dict] = Body(...),
+):
+    """로젠 송장만 독립으로 발급 (ERP/발주확인/발송처리 없음)"""
+    from services.ilogen_client import register_orders, get_sender
+
+    try:
+        if not selected_orders:
+            return {"success": True, "message": "선택된 주문이 없습니다.", "logen": None}
+
+        order_groups, all_po_ids = _parse_selected_orders(selected_orders)
+        logger.info(f"[SS:Logen] 선택 주문: {len(all_po_ids)}건, {len(order_groups)}그룹")
+
+        sender = get_sender(warehouse)
+        ilogen_orders = []
+
+        for oid, group in order_groups.items():
+            first = group[0]
+            fare_code = "020" if "착불" in str(first.get("deliveryFeeType", "")) else "030"
+            ilogen_orders.append({
+                "snd_name": sender["name"], "snd_tel": sender["tel"], "snd_addr": sender["addr"],
+                "rcv_name": first["rcvName"], "rcv_tel": first["rcvTel"], "rcv_addr": first["rcvAddr"],
+                "fare_code": fare_code, "goods_nm": _build_goods_nm(group),
+            })
+
+        if not ilogen_orders:
+            return {"success": True, "logen": {"success": True, "tracking_numbers": []},
+                    "summary": {"total_orders": len(all_po_ids), "logen_registered": 0}}
+
+        logen_res = await register_orders(warehouse, ilogen_orders)
+
+        return {
+            "success": True,
+            "logen": logen_res,
+            "summary": {
+                "total_orders": len(all_po_ids),
+                "total_groups": len(order_groups),
+                "logen_registered": len(ilogen_orders),
+                "tracking_numbers": len(logen_res.get("tracking_numbers", [])),
+            },
+        }
+    except Exception as e:
+        logger.error(f"[SS:Logen] 오류: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+# ═══════════════════════════════════════════
+# 발주확인 독립 처리
+# ═══════════════════════════════════════════
+
+@router.post("/confirm-only")
+async def confirm_only(selected_orders: list[dict] = Body(...)):
+    """네이버 발주확인만 독립 처리"""
+    from services.naver_client import naver_client
+
+    try:
+        if not selected_orders:
+            return {"success": True, "message": "선택된 주문이 없습니다."}
+
+        _, all_po_ids = _parse_selected_orders(selected_orders)
+        if not all_po_ids:
+            return {"success": True, "confirm": {"confirmed": 0, "message": "대상 없음"}}
+
+        logger.info(f"[SS:Confirm] 발주확인 {len(all_po_ids)}건")
+        confirm_result = await naver_client.confirm_orders(all_po_ids)
+
+        return {"success": True, "confirm": confirm_result,
+                "summary": {"total_orders": len(all_po_ids)}}
+    except Exception as e:
+        logger.error(f"[SS:Confirm] 오류: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+# ═══════════════════════════════════════════
+# 발송처리 독립 처리
+# ═══════════════════════════════════════════
+
+@router.post("/dispatch-only")
+async def dispatch_only(dispatch_list: list[dict] = Body(...)):
+    """네이버 발송처리만 독립 처리. [{productOrderId, trackingNumber}]"""
+    from services.naver_client import naver_client
+
+    try:
+        if not dispatch_list:
+            return {"success": True, "message": "대상 없음"}
+
+        items = []
+        for d in dispatch_list:
+            items.append({
+                "productOrderId": d["productOrderId"],
+                "deliveryCompanyCode": "LOGEN",
+                "trackingNumber": d["trackingNumber"],
+            })
+
+        logger.info(f"[SS:Dispatch] 발송처리 {len(items)}건")
+        dispatch_result = await naver_client.dispatch_orders(items)
+
+        return {"success": True, "dispatch": dispatch_result,
+                "summary": {"total": len(items)}}
+    except Exception as e:
+        logger.error(f"[SS:Dispatch] 오류: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+# ═══════════════════════════════════════════
 # 매핑 관리 API
 # ═══════════════════════════════════════════
 

@@ -12,7 +12,7 @@ BASE_DIR = Path(__file__).parent.parent
 # .env 파일 로딩 (프로젝트 루트)
 _env_path = BASE_DIR / ".env"
 if _env_path.exists():
-    load_dotenv(_env_path)
+    load_dotenv(_env_path, interpolate=False)
 
 
 # ─────────────────────────────────────────
